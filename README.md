@@ -1,163 +1,98 @@
-# Systolic GEMM Accelerator on PYNQ-Z2
+# 3x3 Systolic Array GEMM on Zynq-7020 (Vitis HLS)
 
-A 3×3 output-stationary systolic array for matrix multiplication (GEMM), written in
-Vitis HLS with an AXI4-Stream interface and verified in C and C/RTL co-simulation
-against a NumPy golden reference. Target: PYNQ-Z2 (Zynq-7020, `xc7z020clg400-1`).
+A small matrix-multiply accelerator I wrote in Vitis HLS while learning how systolic arrays map to FPGA hardware.
+It multiplies two 3x3 fixed-point matrices (C = A x B) on a 3x3 grid of processing elements (PEs), and I took it
+from C simulation all the way to a Vivado bitstream for the PYNQ-Z2 (xc7z020clg400-1).
 
-```
-C = A × B        A, B : 3×3 fixed-point      C : 3×3 fixed-point
-```
+Status: verified in C simulation and C/RTL co-simulation; bitstream generated with timing met at 100 MHz.
+**It has not been run on the board yet.**
 
----
+Tools: Vitis HLS 2025.2, Vivado 2025.2.
 
-## Architecture
+## How it works
 
-Nine processing elements (PEs) run as concurrent DATAFLOW processes and talk only to
-their neighbours through FIFO streams. Rows of **A** enter from the left, columns of
-**B** enter from the top. Each PE multiplies, accumulates locally, and forwards `a` to
-the right and `b` downward. After N = 3 steps, every PE emits its own `C[i][j]`.
+- Operands are `ap_fixed<16,8>` and the accumulator is `ap_fixed<32,16>`.
+- A and B come in on two AXI4-Stream ports (`in_A`, `in_B`, 9 beats each). C goes out on `out_C`
+  (9 beats, TLAST on the last one). Start/done is over AXI-Lite (`s_axi_CTRL`).
+- The array is output-stationary: each PE(i,j) keeps its own C(i,j). Values of A move right, values of B move down,
+  and each PE does one multiply-accumulate per pair of inputs.
+- Each PE is its own HLS `DATAFLOW` process. PEs are connected only by `hls::stream` FIFOs, so a PE works as soon as
+  its two input values arrive. The multiply-accumulate in each PE maps to one DSP48E1, which gives 9 DSPs.
 
-```
-            B[k][0]   B[k][1]   B[k][2]
-               │         │         │
-               ▼         ▼         ▼
-A[0][k] ──► PE(0,0) ─► PE(0,1) ─► PE(0,2) ─► sink
-               │         │         │
-               ▼         ▼         ▼
-A[1][k] ──► PE(1,0) ─► PE(1,1) ─► PE(1,2) ─► sink
-               │         │         │
-               ▼         ▼         ▼
-A[2][k] ──► PE(2,0) ─► PE(2,1) ─► PE(2,2) ─► sink
-               │         │         │
-               ▼         ▼         ▼
-             sink      sink      sink
+The top function runs in three steps: read A and B from the streams, run the array, then stream C out.
 
-Each PE(i,j):  acc += a × b   (N times)  →  C[i][j]
-```
+## Waveforms (from C/RTL co-simulation)
 
-| Process | Role |
-|---|---|
-| `feed_A` | Pushes column *k* of A into the left edge of every row at step *k* |
-| `feed_B` | Pushes row *k* of B into the top edge of every column at step *k* |
-| `pe` (×9) | Reads `a`, `b`; MAC into a local accumulator; forwards `a` right, `b` down |
-| `sink_A`, `sink_B` | Drain values leaving the right and bottom edges, so the FIFOs never block |
-| `collect` | Reads each PE's one-shot result stream into `C` |
+I dumped a VCD from the xsim co-simulation and plotted the handshake signals. All cycle numbers below come from
+that simulation (10 ns clock).
 
-The top level streams A and B in off AXI4-Stream, buffers them, runs the systolic core,
-then streams C back out (TLAST on the final element).
+![Whole transaction](docs/cosim_overview.png)
 
-**Dataflow:** output-stationary (each `C[i][j]` stays in its PE until done).
+One multiply takes 50 cycles in co-simulation. The input streams are read first, the array computes from cycle 15
+to 30, and C is streamed out in cycles 41-49 with TLAST on the final beat.
 
----
+![Inside the array](docs/systolic_wavefront.png)
 
-## Data types
+This is the systolic part. PE(i,j) does its first MAC at cycle 17 + i + j, so the computation sweeps across the
+array diagonally (the grid on the right). The results follow the same diagonal: C(i,j) is written at cycle 26 + i + j.
 
-Defined in `og_systolic_gemm.h`:
+The plot also shows the main limit of this version. The feeders write one value per cycle and take turns between the
+three rows, so each PE gets new data only every 2-3 cycles instead of every cycle (PE(0,0) fires at cycles 17, 19
+and 22). The array is correct but under-fed.
 
-| Type | Definition | Integer / fraction bits | Range | Resolution |
-|---|---|---|---|---|
-| `data_t` | `ap_fixed<16,8>` | 8 / 8 | −128 to +127.996 | 2⁻⁸ ≈ 0.0039 |
-| `acc_t` | `ap_fixed<32,16>` | 16 / 16 | ≈ ±32768 | 2⁻¹⁶ |
-| `axis_t` | `ap_axis<32,0,0,0>` | — | 32-bit AXI4-Stream word (TDATA + TLAST/TKEEP/TSTRB) |
+## Results
 
-**Accumulator sizing:** inputs are carried in the low 16 bits of each 32-bit stream word;
-the full 32-bit accumulator is streamed back out. For the demonstrated operand range the
-three-term dot product stays well inside ±32768 (default wrap-around mode). For
-near-full-scale operands, enable `AP_SAT` or widen the integer field.
-
----
-
-## HLS directives used
-
-| Directive | Where | Effect |
+| Step | Result | Report |
 |---|---|---|
-| `DATAFLOW` | systolic core | Feeders, 9 PEs, sinks and collector run concurrently |
-| `UNROLL` | ROW / COL loops | Instantiates 9 physical PEs |
-| `PIPELINE II=1` | every inner loop | One operand pair per clock per PE |
-| `BIND_OP op=mul impl=dsp` | PE multiply | Forces each multiply onto a DSP48E1 slice (16×16 fits one 25×18 DSP) |
-| `ARRAY_PARTITION complete` | stream / buffer arrays | Separate FIFO/register per PE link |
-| `STREAM depth=4 / 2` | a,b / c streams | FIFO depths between processes |
-| `INTERFACE axis` | in_A, in_B, out_C | AXI4-Stream data ports |
+| C simulation | TEST PASSED, RMS error 0% (A = B = [[1,2,3],[4,5,6],[7,8,9]], checked against a C++ reference) | [reports/csim_result.txt](reports/csim_result.txt) |
+| HLS synthesis | Latency 46 cycles, estimated clock 7.299 ns (target 10 ns) | [reports/hls_csynth.rpt](reports/hls_csynth.rpt) |
+| C/RTL co-simulation | Verilog: Pass, latency 50 cycles | [reports/hls_cosim.rpt](reports/hls_cosim.rpt) |
+| Timing (routed) | WNS +1.667 ns, WHS +0.021 ns, clk_fpga_0 = 100 MHz, all constraints met | [reports/vivado_timing_summary_routed.rpt](reports/vivado_timing_summary_routed.rpt) |
+| Utilization (placed, full system) | LUT 4,824 (9.07%), FF 7,056 (6.63%), DSP 9 (4.09%), BRAM 3 tiles (2.14%) | [reports/vivado_utilization_placed.rpt](reports/vivado_utilization_placed.rpt) |
 
----
+The accelerator itself uses no BRAM. The 3 BRAM tiles belong to the two AXI DMAs.
 
-## Interface
+## Vivado block design
 
-Data moves over **AXI4-Stream**; only the control handshake is AXI4-Lite.
+![Block design](docs/block_design.png)
 
-| Port | Type | Direction | Description |
-|---|---|---|---|
-| `in_A` | AXI4-Stream (`axis_t`) | in | 9 beats, A row-major (16-bit operand in low bits) |
-| `in_B` | AXI4-Stream (`axis_t`) | in | 9 beats, B row-major |
-| `out_C` | AXI4-Stream (`axis_t`) | out | 9 beats, C row-major, TLAST on last |
-| `return` | AXI4-Lite (`CTRL`) | ctrl | `ap_start` / `ap_done` / `ap_idle` |
+- The Zynq PS uses the PYNQ-Z2 board preset, with FCLK_CLK0 at 100 MHz and S_AXI_HP0 enabled.
+- `axi_dma_0` (MM2S + S2MM, no scatter-gather) feeds `in_A` and receives `out_C`.
+- `axi_dma_1` (MM2S only) feeds `in_B`. Two DMAs are needed because the HLS code reads A and B in the same loop.
+- The PS reaches the accelerator and both DMAs over M_AXI_GP0, and the DMAs reach DDR over S_AXI_HP0.
+- Addresses: accelerator 0x4000_0000, axi_dma_0 0x41E0_0000, axi_dma_1 0x41E1_0000.
 
-AXI4-Stream pairs with AXI DMA on the PS side. For much larger N, add tiling and/or
-`m_axi` (direct DDR access).
-
----
-
-## Repository structure
+## Files
 
 ```
-├── src/
-│   ├── og_systolic_gemm.h     # N, data_t, acc_t, axis_t, top-level prototype
-│   └── og_systolic_gemm.cpp   # PE, feeders, sinks, collector, systolic core, top level
-├── tb/
-│   └── tb_og_systolic_gemm.cpp # C-sim / co-sim testbench (streams in A,B; checks C)
-├── hw/                         # (pending board build) .bit + .hwh, same base name
-├── notebooks/                  # (pending) PYNQ DMA bring-up + NumPy comparison
-└── docs/                       # screenshots: HLS report, timing, resource estimates
+og_systolic_gemm/
+  og_systolic_gemm.cpp / .h    HLS design (top function: og_systolic_gemm)
+  tb_og_systolic_gemm.cpp      C test bench
+  hls_config.cfg               HLS settings (part, flow, IP packaging)
+vivado/build_vivado.tcl        builds the block design, bitstream and reports
+reports/                       the reports the numbers above come from
+docs/                          waveform and block design images
 ```
 
----
+## Building it
 
-## Build flow
+From the top of the repo:
 
-1. **Vitis HLS:** C simulation → C synthesis → C/RTL co-simulation → Export RTL (IP).
-   Top function `og_systolic_gemm`, part `xc7z020clg400-1`, 10 ns clock.
-2. **Vivado:** Block design with Zynq-7000 PS (PYNQ-Z2 preset) + the exported IP, with
-   **AXI DMA** engines driving `in_A`/`in_B` and capturing `out_C` → generate bitstream.
-3. **Files to board:** copy the `.bit` and `.hwh` with the **same base name** into one
-   folder on the PYNQ-Z2.
+```
+cd og_systolic_gemm
+vitis-run --mode hls --csim    --config hls_config.cfg --work_dir og_systolic_gemm_rebuild
+v++ -c    --mode hls           --config hls_config.cfg --work_dir og_systolic_gemm_rebuild
+vitis-run --mode hls --cosim   --config hls_config.cfg --work_dir og_systolic_gemm_rebuild
+vitis-run --mode hls --package --config hls_config.cfg --work_dir og_systolic_gemm_rebuild
+cd ..
+vivado -mode batch -source vivado/build_vivado.tcl
+```
 
-## Running on PYNQ-Z2 (planned, DMA-based)
+The Vivado project is created in `vivado/build/`. The PYNQ-Z2 board files need to be installed in Vivado for the
+board preset; otherwise the script falls back to the bare part.
 
-1. Load the overlay with `pynq.Overlay("<name>.bit")`.
-2. Allocate contiguous buffers with `pynq.allocate` (int16 in, int32 out).
-3. Scale inputs: real value × 2⁸ for `ap_fixed<16,8>`.
-4. `dma.sendchannel.transfer(buf_A)` / `transfer(buf_B)`, `dma.recvchannel.transfer(buf_C)`.
-5. Read C back and divide by 2¹⁶ (for `ap_fixed<32,16>`).
-6. Compare with `numpy.matmul(A, B)`.
+## Next steps
 
-*(On-board bring-up not yet completed; functional correctness is verified in
-C/RTL co-simulation.)*
-
----
-
-## Results (post-synthesis, Vitis HLS 2025.2)
-
-| Metric | Value | Available |
-|---|---|---|
-| Target clock | 10.00 ns | — |
-| Estimated clock | 7.299 ns (**≈137 MHz**) | — |
-| Latency | ≈46 cycles end-to-end (≈17-cycle compute core) | — |
-| DSP48E1 | **9** (4.1%) | 220 |
-| LUT | **5,604** (10.5%) | 53,200 |
-| FF | **5,453** (5.1%) | 106,400 |
-| BRAM | **0** | 140 |
-| Correctness | matches NumPy golden in C/RTL co-sim | — |
-| Hardware vs ARM (NumPy) | not yet measured (board bring-up pending) | — |
-
----
-
-## Limitations and next steps
-
-- Fixed 3×3; larger matrices need tiling or a larger N within the 220-DSP budget.
-- On-board DMA bring-up and an ARM-vs-FPGA timing comparison are the next steps.
-- Unskewed, buffered feeding; a streaming/skewed feed would overlap I/O with compute.
-- Accumulator uses default wrap mode; add `AP_SAT` if N or input range grows.
-- Implementation using Bluespec SystemVerilog
-## Tools
-
-Vitis HLS · Vivado · PYNQ · Python / NumPy · PYNQ-Z2 (Zynq-7020)
+- Feed all three rows of A and all three columns of B every cycle, so each PE does one MAC per cycle.
+- Overlap reading, computing and writing instead of running them one after another.
+- Run it on the PYNQ-Z2 and measure the real latency, including the DMA transfers.
